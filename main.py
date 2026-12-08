@@ -9,11 +9,12 @@ Regras de negócio:
       .xls / .xlsx    → ignorado com aviso (Excel não é esperado)
       subpasta        → ignorada com aviso (sinal de algo errado)
       qualquer outro  → ignorado com aviso
-  - Após a extração (opcional, ligado por padrão), separa os PDFs da pasta de
-    destino por banco do projeto (Formulário 18):
-      341 → "341 - ITAU" | 001 → "001 - BB" | 104 → "104 - CAIXA"
+  - Após a extração (opcional, ligado por padrão), envia os PDFs da pasta de
+    destino para a pasta Sispag do banco do projeto (Formulário 18):
+      341 → G:\\02 - Sispag Itaú | 001 → G:\\03 - Sispag BB | 104 → G:\\03.1 - Sispag Caixa
       remove a data da frente (AAAA-MM-DD-) e/ou o tracinho inicial do nome;
-      filial 010100001 recebe o vencimento (VENC:) na frente se vencer a partir de amanhã.
+      filial 010100001 recebe o vencimento (VENC:) na frente se vencer a partir de
+      amanhã e, nesse caso, vai para G:\\05 - FUTUROS (qualquer banco).
 
 Dependências extras: pip install reportlab pypdf
 """
@@ -64,7 +65,12 @@ EXT_EXCEL     = {".xls", ".xlsx", ".xlsm", ".xlsb"}
 PADRAO_NOME = re.compile(r"^[\d-]*\d{9}-\d{9}-\d{14}[\d-]*$")
 
 # Separação por banco do projeto (Formulário 18)
-BANCOS = {"341": "341 - ITAU", "001": "001 - BB", "104": "104 - CAIXA"}
+BANCOS = {
+    "341": r"G:\02 - Sispag Itaú",
+    "001": r"G:\03 - Sispag BB",
+    "104": r"G:\03.1 - Sispag Caixa",
+}
+PASTA_FUTUROS = r"G:\05 - FUTUROS"
 FILIAL_COM_VENCIMENTO = "010100001"
 _PADRAO_BANCO = re.compile(r"BANCO DO PROJETO:\s*(\d+)")
 _PADRAO_VENC  = re.compile(r"VENC:\s*(\d{2})/(\d{2})/(\d{4})")
@@ -163,11 +169,13 @@ def ler_formulario_18(caminho_pdf: str) -> tuple:
 
 def separar_por_banco(pasta: str, log, contadores: dict) -> None:
     """
-    Move os PDFs soltos em `pasta` para a subpasta do banco do projeto.
+    Move os PDFs soltos em `pasta` para a pasta Sispag do banco do projeto.
     Remove a data da frente e/ou o tracinho inicial; a filial 010100001 recebe o
-    vencimento na frente se vencer a partir de amanhã. Nunca sobrescreve arquivos.
+    vencimento na frente se vencer a partir de amanhã e vai para a pasta FUTUROS.
+    Nunca sobrescreve arquivos nem cria as pastas Sispag/FUTUROS (se não existirem,
+    por exemplo com o G: desconectado, o arquivo fica na pasta de destino).
     """
-    log("─── SEPARAÇÃO POR BANCO ─────────────────────────")
+    log("─── ENVIO PARA SISPAG / FUTUROS ─────────────────")
     if not PYPDF_OK:
         log("ERRO   | pypdf não está instalado — separação por banco não executada", "error")
         contadores["erros"] += 1
@@ -193,23 +201,29 @@ def separar_por_banco(pasta: str, log, contadores: dict) -> None:
             continue
 
         novo_nome = _PREFIXO_DATA_FORMATADA.sub("", arquivo)
+        pasta_final = BANCOS[banco]
         if novo_nome.startswith(FILIAL_COM_VENCIMENTO):
             if vencimento is None:
                 log(f"AVISO  | [{arquivo}] filial {FILIAL_COM_VENCIMENTO} sem VENC no Formulário 18 (separado sem data)")
             elif vencimento > hoje:
                 novo_nome = f"{vencimento}-{novo_nome}"
+                pasta_final = PASTA_FUTUROS
 
-        pasta_banco = os.path.join(pasta, BANCOS[banco])
-        destino = os.path.join(pasta_banco, novo_nome)
+        nome_pasta_final = os.path.basename(pasta_final)
+        if not os.path.isdir(pasta_final):
+            log(f"ERRO   | Pasta [{pasta_final}] não encontrada — [{arquivo}] não separado", "error")
+            contadores["nao_separados"] += 1
+            continue
+
+        destino = os.path.join(pasta_final, novo_nome)
         if os.path.exists(destino):
-            log(f"AVISO  | Já existe [{novo_nome}] em [{BANCOS[banco]}] — [{arquivo}] não separado")
+            log(f"AVISO  | Já existe [{novo_nome}] em [{nome_pasta_final}] — [{arquivo}] não separado")
             contadores["nao_separados"] += 1
             continue
 
         try:
-            os.makedirs(pasta_banco, exist_ok=True)
             shutil.move(origem, destino)
-            log(f"OK     | [{BANCOS[banco]}] {arquivo} → {novo_nome}")
+            log(f"OK     | [{nome_pasta_final}] {arquivo} → {novo_nome}")
             contadores["separados"] += 1
         except OSError as e:
             log(f"ERRO   | Falha ao separar [{arquivo}] — {e}", "error")
@@ -408,8 +422,8 @@ def processar_worker(
         log(f"Pastas protocolo vazias : {contadores['vazias']}")
         log(f"Pastas removidas        : {contadores['pastas_removidas']}")
         if separar_bancos:
-            log(f"Separados por banco     : {contadores['separados']}")
-            log(f"Não separados           : {contadores['nao_separados']}")
+            log(f"Enviados Sispag/FUTUROS : {contadores['separados']}")
+            log(f"Não enviados            : {contadores['nao_separados']}")
         fila_ui.put(("concluido", contadores))
 
 
@@ -494,7 +508,7 @@ class App(ctk.CTk):
         self.var_separar = ctk.BooleanVar(value=True)
         ctk.CTkCheckBox(
             self,
-            text="Separar por banco após extrair (341 ITAU / 001 BB / 104 CAIXA)",
+            text="Enviar para Sispag após extrair (Itaú / BB / Caixa) e futuros para FUTUROS",
             variable=self.var_separar,
         ).pack(anchor="w", **pad, pady=4)
 
@@ -661,14 +675,14 @@ class App(ctk.CTk):
         if c["vazias"]:
             avisos.append(f"⚠ {c['vazias']} pasta(s) protocolo vazia(s)")
         if c["nao_separados"]:
-            avisos.append(f"⚠ {c['nao_separados']} PDF(s) não separado(s) por banco (ficaram na pasta de destino)")
+            avisos.append(f"⚠ {c['nao_separados']} PDF(s) não enviado(s) para Sispag/FUTUROS (ficaram na pasta de destino)")
 
         corpo = (
             f"✔ {c['movidos']} PDF(s) movido(s)\n"
             f"✔ {c['pastas_removidas']} pasta(s) protocolo removida(s)\n"
         )
         if c["separados"]:
-            corpo += f"✔ {c['separados']} PDF(s) separado(s) por banco\n"
+            corpo += f"✔ {c['separados']} PDF(s) enviado(s) para Sispag/FUTUROS\n"
         corpo += f"✖ {c['erros']} erro(s)\n"
         if avisos:
             corpo += "\n" + "\n".join(avisos)
